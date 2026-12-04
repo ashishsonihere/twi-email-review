@@ -71,6 +71,7 @@
   .c-link.danger { color: #94a3b8; }
   .c-link.danger:hover { color: #870b0b; }
   .c-actions { display: flex; gap: 6px; }
+  .comment-item.focused { border-color: #f59e0b; box-shadow: 0 0 0 2px rgba(245,158,11,.25); }
   .comment-item.editing { border-color: #22538e; cursor: default; background: #f8fafd; }
   .share-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .toast { position: fixed; bottom: 20px; right: 20px; background: #1c2430; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; display: none; z-index: 99; box-shadow: 0 8px 20px rgba(0,0,0,.2); }
@@ -158,6 +159,9 @@ let curEmailIdx = 0;
 let commentMode = true;
 let sidebarTab = 'this';
 let selectedQuote = '';
+let selectedRow = -1;
+let pendingFocus = null;
+let focusedId = null;
 const STORAGE_KEY = 'twi_email_review_comments_v1';
 
 const DELETED_KEY = 'twi_email_review_deleted_v1';
@@ -180,8 +184,12 @@ function loadComments() {
     const decoded = JSON.parse(decodeURIComponent(escape(atob(hash.slice(3)))));
     if (Array.isArray(decoded)) incoming = decoded;
   } catch(e) {}
-  // Opening a shared link used to replace everything saved in this browser.
-  // Now it merges, and keeps a copy of what was here first.
+  return mergeIncoming(local, incoming);
+}
+
+// Opening a shared link used to replace everything saved in this browser.
+// Now it merges, and keeps a copy of what was here first.
+function mergeIncoming(local, incoming) {
   if (local.length) { try { localStorage.setItem(BACKUP_KEY, JSON.stringify(local)); } catch(e) {} }
   const deleted = new Set(readJson(DELETED_KEY));
   const byId = new Map(local.map(c => [c.id, c]));
@@ -243,7 +251,10 @@ function renderEmail() {
   else { rawLink.style.display = 'none'; }
 
   const frame = document.getElementById('previewFrame');
-  frame.onload = () => attachIframeHooks(frame);
+  frame.onload = () => {
+    attachIframeHooks(frame);
+    if (pendingFocus) { const c = pendingFocus; pendingFocus = null; setTimeout(() => highlightComment(c), 150); }
+  };
   frame.srcdoc = cur.html || '<p style="padding:24px;font-family:sans-serif;color:#5a6573;">Empty template</p>';
 }
 
@@ -257,6 +268,9 @@ function attachIframeHooks(frame) {
       .twi-hover { outline: 2px dashed #22538e !important; outline-offset: 2px; }
       .twi-selected { outline: 2px solid #870b0b !important; outline-offset: 2px; }
       img { cursor: pointer !important; }
+      .twi-focus { outline: 3px solid #f59e0b !important; outline-offset: 3px; background-color: rgba(245,158,11,.14) !important;
+        animation: twiPulse 1.2s ease-out 2; }
+      @keyframes twiPulse { 0% { outline-color: #870b0b; } 100% { outline-color: #f59e0b; } }
     `;
     doc.head.appendChild(style);
 
@@ -308,6 +322,7 @@ function attachIframeHooks(frame) {
         doc.querySelectorAll('.twi-selected').forEach(n => n.classList.remove('twi-selected'));
         const tr = anchorNode ? anchorNode.closest('tr') : null;
         if (tr) tr.classList.add('twi-selected');
+        selectedRow = tr ? Array.prototype.indexOf.call(doc.querySelectorAll('tr'), tr) : -1;
         document.getElementById('commentInput').focus();
         setTimeout(() => { justSelectedText = false; }, 120);
       }
@@ -324,6 +339,7 @@ function attachIframeHooks(frame) {
       doc.querySelectorAll('.twi-selected').forEach(n => n.classList.remove('twi-selected'));
       const tr = ev.target.closest('tr');
       if (tr) tr.classList.add('twi-selected');
+      selectedRow = tr ? Array.prototype.indexOf.call(doc.querySelectorAll('tr'), tr) : -1;
       document.getElementById('compInput').value = detectSection(ev.target);
       selectedQuote = '';
       document.getElementById('quoteWrap').style.display = 'none';
@@ -355,8 +371,10 @@ function addComment() {
     status: document.getElementById('statusInput').value,
     text,
     ts: new Date().toLocaleString(),
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    row: selectedRow
   });
+  selectedRow = -1;
   document.getElementById('commentInput').value = '';
   selectedQuote = '';
   document.getElementById('quoteWrap').style.display = 'none';
@@ -414,6 +432,83 @@ function jumpTo(folderIdx, emailIdx, emailId) {
   renderComments();
 }
 
+// Click a comment: open its email, scroll to the exact line or section, and highlight it.
+function focusComment(id) {
+  const c = COMMENTS.find(x => x.id === id);
+  if (!c) return;
+  focusedId = id;
+  const cur = CATALOG[curFolderIdx].emails[curEmailIdx];
+  if (cur.id === c.emailId) { renderComments(); highlightComment(c); return; }
+  pendingFocus = c;
+  jumpTo(c.folderIdx, c.emailIdx, c.emailId);
+}
+
+function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim().toLowerCase(); }
+
+function findTarget(doc, c) {
+  const all = Array.from(doc.body.querySelectorAll('*'));
+  const smallest = (els, test) => {
+    let best = null, bestLen = Infinity;
+    for (const el of els) {
+      const t = norm(el.innerText);
+      if (t && test(t) && t.length < bestLen) { best = el; bestLen = t.length; }
+    }
+    return best;
+  };
+  const comp = String(c.component || '');
+  if (c.quote) {
+    const q = norm(c.quote).slice(0, 80);
+    const hit = smallest(all, t => t.includes(q));
+    if (hit) return { el: hit, quote: c.quote };
+  }
+  if (comp.startsWith('Image: ')) {
+    const alt = norm(comp.slice(7));
+    const img = Array.from(doc.images).find(i => norm(i.alt).startsWith(alt));
+    if (img) return { el: img };
+  }
+  if (comp.startsWith('Button / Link: ')) {
+    const label = norm(comp.slice(15));
+    const a = smallest(Array.from(doc.querySelectorAll('a')), t => t.startsWith(label));
+    if (a) return { el: a };
+  }
+  // Sections are matched on letters and digits only, so spacing and punctuation changes don't matter.
+  const bare = t => norm(t).replace(/[^a-z0-9]+/g, '');
+  const prefix = bare(comp.replace(/\.\.\.$/, ''));
+  const rows = Array.from(doc.querySelectorAll('tr'));
+  if (typeof c.row === 'number' && rows[c.row] && (!prefix || bare(rows[c.row].innerText).startsWith(prefix.slice(0, 30)))) return { el: rows[c.row] };
+  if (prefix && prefix !== 'emailsection' && prefix !== 'generalemail') {
+    const pick = test => {
+      let best = null, bestLen = Infinity;
+      for (const tr of rows) { const t = bare(tr.innerText); if (t && test(t) && t.length < bestLen) { best = tr; bestLen = t.length; } }
+      return best;
+    };
+    const tr = pick(t => t.startsWith(prefix)) || pick(t => t.includes(prefix.slice(0, 40))) || pick(t => t.includes(prefix.slice(0, 20)));
+    if (tr) return { el: tr };
+  }
+  return null;
+}
+
+function highlightComment(c) {
+  const frame = document.getElementById('previewFrame');
+  const doc = frame.contentDocument;
+  if (!doc || !doc.body) return;
+  doc.querySelectorAll('.twi-focus').forEach(n => n.classList.remove('twi-focus'));
+  const target = findTarget(doc, c);
+  if (!target) { toast('Could not find that exact spot. The email may have changed since this comment.'); return; }
+  const box = target.el.tagName === 'IMG' || target.el.tagName === 'A' ? target.el : (target.el.closest('tr') || target.el);
+  box.classList.add('twi-focus');
+  frame.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  if (target.quote) {
+    // Select the quoted words so the exact line stands out.
+    try {
+      const sel = doc.getSelection(); sel.removeAllRanges();
+      const win = frame.contentWindow;
+      if (win.find) win.find(target.quote.slice(0, 120).replace(/\s+/g, ' '), false, false, true);
+    } catch (e) {}
+  }
+}
+
 function renderComments() {
   const cur = CATALOG[curFolderIdx].emails[curEmailIdx];
   const thisC = COMMENTS.filter(c => c.emailId === cur.id);
@@ -449,7 +544,7 @@ function renderComments() {
       </div>`;
     }
     const meta = escapeHtml(c.ts || '') + (c.edited ? ' &middot; edited ' + escapeHtml(c.edited) : '');
-    return `<div class="comment-item" onclick="jumpTo(${Number(c.folderIdx)}, ${Number(c.emailIdx)}, '${escapeHtml(c.emailId || '')}')">
+    return `<div class="comment-item ${c.id === focusedId ? 'focused' : ''}" onclick="focusComment('${id}')" title="Show this spot in the email">
       ${head}
       <div class="c-comp">${escapeHtml(c.component)}</div>
       ${qHtml}
@@ -469,10 +564,49 @@ function escapeHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
-function copyShareLink() {
-  const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(COMMENTS))));
-  const url = window.location.origin + window.location.pathname + '#r=' + encoded;
-  navigator.clipboard.writeText(url).then(() => toast('Shareable link with all comments copied!'));
+// Short links: only the fields the page can't work out itself, compressed.
+// Folder, email name and position come back from the email id.
+const SHORT_FIELDS = ['id', 'emailId', 'author', 'component', 'quote', 'status', 'text', 'ts', 'createdAt', 'editedAt', 'edited', 'row'];
+const unb64url = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), ch => ch.charCodeAt(0));
+
+async function packComments(list) {
+  const rows = list.map(c => SHORT_FIELDS.map(f => c[f] === undefined || c[f] === '' ? null : c[f]));
+  const stream = new Blob([JSON.stringify(rows)]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(out).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function unpackComments(text) {
+  const stream = new Blob([unb64url(text)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const rows = JSON.parse(await new Response(stream).text());
+  return rows.map(r => {
+    const c = {};
+    SHORT_FIELDS.forEach((f, i) => { if (r[i] !== null && r[i] !== undefined) c[f] = r[i]; });
+    if (c.quote === undefined) c.quote = '';
+    CATALOG.forEach((g, gi) => g.emails.forEach((e, ei) => {
+      if (e.id === c.emailId) Object.assign(c, { folderIdx: gi, emailIdx: ei, folder: g.folder, emailName: e.name });
+    }));
+    return c;
+  });
+}
+
+async function copyShareLink() {
+  if (!COMMENTS.length) { toast('No comments to share yet'); return; }
+  let url;
+  try {
+    url = window.location.origin + window.location.pathname + '#z=' + await packComments(COMMENTS);
+  } catch (e) {
+    // Older browsers without compression: the long link still works.
+    url = window.location.origin + window.location.pathname + '#r=' + btoa(unescape(encodeURIComponent(JSON.stringify(COMMENTS))));
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Feedback link copied (' + COMMENTS.length + ' comments)');
+  } catch (e) {
+    prompt('Copy this feedback link:', url);
+  }
 }
 
 function exportTxt() {
@@ -505,9 +639,15 @@ function setWidth(mode) {
   document.getElementById('previewFrame').classList.toggle('mobile', mode==='mobile');
 }
 
-renderNav();
-renderEmail();
-renderComments();
+(async function init() {
+  if ((window.location.hash || '').startsWith('#z=')) {
+    try { COMMENTS = mergeIncoming(readJson(STORAGE_KEY), await unpackComments(window.location.hash.slice(3))); }
+    catch (e) { toast('That feedback link looks incomplete. Ask for it to be copied again.'); }
+  }
+  renderNav();
+  renderEmail();
+  renderComments();
+})();
 </script>
 </body>
 </html>
